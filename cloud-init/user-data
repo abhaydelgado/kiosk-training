@@ -1,0 +1,27 @@
+#cloud-config
+# Training kiosk — minimal first boot, Ubuntu Server 24.04 LTS arm64 on Raspberry Pi 5.
+#
+# Only identity: hostname, clock, keyboard and one admin account. No packages, no
+# services, no reboot. The Ubuntu Raspberry Pi image has no login account without this.
+#
+# After it boots to a login prompt, log in as kioskadmin and run:
+#   sudo bash /boot/firmware/kiosk-setup.sh
+
+hostname: kiosk-training
+manage_etc_hosts: true
+timezone: America/Chicago
+
+keyboard:
+  model: pc105
+  layout: us
+
+disable_root: true
+ssh_pwauth: false
+
+users:
+  - name: kioskadmin
+    gecos: Kiosk Administrator
+    groups: [adm, sudo]
+    shell: /bin/bash
+    lock_passwd: false
+    passwd: 'REPLACE_WITH_PASSWORD_HASH'
