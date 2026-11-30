@@ -890,9 +890,9 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 # The branch's newest commit first: raw.githubusercontent.com can serve a branch's files up to
-# 5 minutes stale, a commit's files never change.
+# 5 minutes stale, a commit's files never change. The ?t= stops a cached answer for the commit.
 commit=$(curl -fsSL --max-time 20 -H "Accept: application/vnd.github.sha" \
-    "https://api.github.com/repos/$REPO/commits/$BRANCH")
+    "https://api.github.com/repos/$REPO/commits/$BRANCH?t=$(date +%s)")
 if [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
     echo "GitHub did not answer with a commit; nothing changed. Is the network up?" >&2
     exit 1
