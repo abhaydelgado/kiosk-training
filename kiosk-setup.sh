@@ -8,6 +8,7 @@
 # new folder at /boot/firmware/training and re-run; it is moved into /opt/training.
 # This file is public (github.com/abhaydelgado/kiosk-training): no passwords, keys or training
 # files in it.
+# Settings (screensaver wait): /etc/training-kiosk.conf — edit on the Pi, kept across updates.
 #
 # Result: the Pi boots straight into a fullscreen list of everything under /opt/training.
 # Presentations open in LibreOffice slideshow mode and videos in mpv; PDFs are shown by the list
@@ -233,6 +234,9 @@ screen dims under a spinning wheel and ignores the mouse and keyboard.
 
 Keys: arrows move · Enter opens a file or folds a folder · Esc closes a PDF, cancels a file that
 never finished opening, or folds every folder and returns to the top of the list.
+
+After SCREENSAVER_SECONDS (from /etc/training-kiosk.conf) without keyboard or mouse use on the list,
+the wallpaper covers the screen until a key, click or mouse movement.
 """
 
 import math
@@ -257,6 +261,10 @@ VIEWERS = {
 }
 PAGE_FORMAT = "png"  # pdftoppm output; Tk 8.6 reads PNG
 OPEN_TIMEOUT = 120   # seconds a file may take to appear before opening is given up
+CONFIG = Path("/etc/training-kiosk.conf")
+WALLPAPER = Path("/opt/training-kiosk/wallpaper.png")
+SCREENSAVER_DEFAULT = 300  # seconds, when the config file is missing or the value unreadable
+WAKE_DISTANCE = 10         # pixels the mouse must move to wake the screen (ignores jitter)
 
 NORMAL = {"bg": "#111827", "panel": "#1f2937", "fg": "#f9fafb", "dim": "#9ca3af", "accent": "#2563eb"}
 SHADE = 0.4  # brightness kept while loading: looks like a dark see-through layer over the list
@@ -360,6 +368,19 @@ class Selector:
         self.overlay.bind("<Key>", self.overlay_key)
         self.page_view.bind("<Tab>", lambda e: "break")  # keep the keyboard on the page
 
+        # Screensaver: the wallpaper over the whole window. Created last so it covers everything.
+        self.saver = tk.Label(root, bg="black")
+        self.saver.bind("<Key>", self.wake)
+        self.saver.bind("<Button>", self.wake)
+        self.saver.bind("<Motion>", self.saver_motion)
+        self.wallpaper = None
+        self.saver_seconds = SCREENSAVER_DEFAULT
+        self.config_stamp = "unread"
+        self.last_input = self.list_since = time.monotonic()
+        self.saver_pointer = (0, 0)
+        for event in ("<Key>", "<Button>", "<Motion>"):
+            root.bind_all(event, self.note_input, add="+")
+
         root.bind("<Escape>", self.escape)
         root.bind("<Visibility>", self.visibility)
         self.apply_palette(NORMAL)
@@ -369,6 +390,8 @@ class Selector:
                            else f"No training files found in {TRAINING}")
         self.reset_view()
         root.focus_force()
+        root.after(1000, self.load_wallpaper)
+        self.watch_idle()
 
     # ----- list -------------------------------------------------------------------------------
 
@@ -550,6 +573,85 @@ class Selector:
         if self.pdf is None:
             self.tree.focus_set()
 
+    # ----- screensaver ------------------------------------------------------------------------
+
+    def read_config(self):
+        """SCREENSAVER_SECONDS from CONFIG (KEY=value lines, # comments), re-read whenever the
+        file changes, so an edit applies within a second."""
+        try:
+            stamp = CONFIG.stat().st_mtime_ns
+        except OSError:
+            stamp = None
+        if stamp == self.config_stamp:
+            return
+        self.config_stamp = stamp
+        try:
+            text = CONFIG.read_text()
+        except OSError:
+            text = ""
+        settings = {}
+        for line in text.splitlines():
+            key, sep, value = line.split("#", 1)[0].partition("=")
+            if sep:
+                settings[key.strip()] = value.strip().strip("\"'")
+        try:
+            self.saver_seconds = max(0, int(settings.get("SCREENSAVER_SECONDS",
+                                                         SCREENSAVER_DEFAULT)))
+        except ValueError:
+            self.saver_seconds = SCREENSAVER_DEFAULT
+
+    def note_input(self, event):
+        self.last_input = time.monotonic()
+
+    def watch_idle(self):
+        """Once a second: bring the wallpaper up after saver_seconds of quiet on the list. Never
+        while a file is opening or open, and the wait starts again when one closes."""
+        self.read_config()
+        now = time.monotonic()
+        on_list = (self.viewer is None and self.pdf is None and not self.loading
+                   and not self.saver.winfo_manager())
+        if not on_list:
+            self.list_since = now
+        elif self.saver_seconds and now - max(self.last_input, self.list_since) >= self.saver_seconds:
+            self.show_saver()
+        self.root.after(1000, self.watch_idle)
+
+    def load_wallpaper(self):
+        """The wallpaper, shrunk by a whole factor to the smallest size that still fills the
+        screen; the label shows its middle, so nothing is stretched."""
+        if self.wallpaper is not None:
+            return
+        try:
+            image = tk.PhotoImage(file=str(WALLPAPER))
+        except tk.TclError:
+            return  # none installed: the screen just goes black
+        factor = max(1, min(image.width() // self.screen[0], image.height() // self.screen[1]))
+        self.wallpaper = image.subsample(factor) if factor > 1 else image
+
+    def show_saver(self):
+        self.reset_view()  # the next person starts at the top of the list
+        self.load_wallpaper()
+        self.saver.config(image=self.wallpaper or "")
+        self.saver.place(x=0, y=0, relwidth=1, relheight=1)
+        self.saver.lift()
+        self.saver_pointer = self.root.winfo_pointerxy()
+        # Every key and click now goes to the wallpaper, which only wakes the screen.
+        self.saver.grab_set()
+        self.saver.focus_set()
+
+    def saver_motion(self, event):
+        x, y = self.saver_pointer
+        if abs(event.x_root - x) + abs(event.y_root - y) >= WAKE_DISTANCE:
+            return self.wake(event)
+        return "break"
+
+    def wake(self, event=None):
+        self.saver.grab_release()
+        self.saver.place_forget()
+        self.last_input = time.monotonic()
+        self.tree.focus_set()
+        return "break"  # the waking key or click does nothing else
+
     # ----- PDF view ---------------------------------------------------------------------------
 
     def open_pdf(self, path):
@@ -668,6 +770,36 @@ write_file /home/kiosk/.config/libreoffice/4/user/registrymodifications.xcu 0644
 </oor:items>
 EOF
 
+# Settings the admin edits on the Pi. Written only when missing, so edits survive kiosk-update.
+if [[ ! -f /etc/training-kiosk.conf ]]; then
+    write_file /etc/training-kiosk.conf 0644 <<'EOF'
+# Training kiosk settings. Edit with:  sudo nano /etc/training-kiosk.conf
+# A saved change applies within a second, no restart. kiosk-update never overwrites this file.
+
+# Seconds without keyboard or mouse use on the training list before the wallpaper covers the
+# screen (300 = 5 minutes). Never comes on while a presentation, PDF or video is open.
+# 0 turns it off.
+SCREENSAVER_SECONDS=10
+EOF
+fi
+
+# Screensaver wallpaper: one dropped on the card as /boot/firmware/wallpaper.png wins (and is
+# removed from there); otherwise the repo's nammo.png; with neither (offline) the installed one
+# stays. KIOSK_COMMIT comes from kiosk-update, so the picture matches this script's version.
+if [[ -f /boot/firmware/wallpaper.png ]]; then
+    install -m 0644 /boot/firmware/wallpaper.png /opt/training-kiosk/wallpaper.png
+    rm -f /boot/firmware/wallpaper.png
+    echo "wallpaper: from the SD card"
+elif curl -fsSL --max-time 60 -o /opt/training-kiosk/wallpaper.png.new \
+        "https://raw.githubusercontent.com/abhaydelgado/kiosk-training/${KIOSK_COMMIT:-main}/nammo.png"; then
+    install -m 0644 /opt/training-kiosk/wallpaper.png.new /opt/training-kiosk/wallpaper.png
+    rm -f /opt/training-kiosk/wallpaper.png.new
+    echo "wallpaper: from GitHub"
+else
+    rm -f /opt/training-kiosk/wallpaper.png.new
+    echo "wallpaper: not downloaded; $([[ -f /opt/training-kiosk/wallpaper.png ]] && echo keeping the installed one || echo the screensaver shows black)"
+fi
+
 # kiosk-update: fetches the newest version of this script from GitHub and runs it, so changes
 # reach the Pi without taking the SD card out.
 write_file /usr/local/sbin/kiosk-update 0755 <<'EOF'
@@ -697,7 +829,7 @@ if [[ "$(head -n 1 "$script")" != "#!/bin/bash" ]] || ! bash -n "$script"; then
     exit 1
 fi
 echo "Running kiosk-setup.sh from $REPO at ${commit:0:7}"
-bash "$script"
+KIOSK_COMMIT=$commit bash "$script"
 EOF
 
 # ---------------------------------------------------------------------------------------
