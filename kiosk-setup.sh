@@ -289,6 +289,43 @@ def label(name):
     return name.replace("_", " ")
 
 
+def fit(size, box):
+    """The largest size with size's proportions that fits inside box."""
+    scale = min(box[0] / size[0], box[1] / size[1])
+    return max(1, round(size[0] * scale)), max(1, round(size[1] * scale))
+
+
+def picture_pdf(ppm, pdf):
+    """Wrap a binary PPM in a one-page PDF of the same size, so pdftoppm can scale it."""
+    data = Path(ppm).read_bytes()
+    header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+    width, height = int(header[1]), int(header[2])
+    pixels = data[header.end():]
+    content = b"q %d 0 0 %d 0 0 cm /Im Do Q" % (width, height)
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Resources << /XObject << /Im 5 0 R"
+        b" >> >> /Contents 4 0 R >>" % (width, height),
+        b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content),
+        b"<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB"
+        b" /BitsPerComponent 8 /Interpolate true /Length %d >>\nstream\n" % (width, height,
+                                                                             len(pixels))
+        + pixels + b"\nendstream",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    out += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1,
+                                                                             xref)
+    Path(pdf).write_bytes(out)
+
+
 class Selector:
     SPOKES = 12
 
@@ -374,6 +411,7 @@ class Selector:
         self.saver.bind("<Button>", self.wake)
         self.saver.bind("<Motion>", self.saver_motion)
         self.wallpaper = None
+        self.wallpaper_job = None  # the wallpaper being scaled to the screen, while that runs
         self.saver_seconds = SCREENSAVER_DEFAULT
         self.config_stamp = "unread"
         self.last_input = self.list_since = time.monotonic()
@@ -617,16 +655,54 @@ class Selector:
         self.root.after(1000, self.watch_idle)
 
     def load_wallpaper(self):
-        """The wallpaper, shrunk by a whole factor to the smallest size that still fills the
-        screen; the label shows its middle, so nothing is stretched."""
-        if self.wallpaper is not None:
+        """Make the wallpaper as large as fits on the screen, proportions kept; the label centres
+        it on black. Tk can only shrink by whole factors, so pdftoppm does the scaling, smoothly,
+        in the background: the picture goes in as a one-page PDF."""
+        if self.wallpaper is not None or self.wallpaper_job is not None:
             return
         try:
             image = tk.PhotoImage(file=str(WALLPAPER))
         except tk.TclError:
             return  # none installed: the screen just goes black
-        factor = max(1, min(image.width() // self.screen[0], image.height() // self.screen[1]))
-        self.wallpaper = image.subsample(factor) if factor > 1 else image
+        size = fit((image.width(), image.height()), self.screen)
+        if size == (image.width(), image.height()):
+            self.wallpaper = image
+            return
+        folder = tempfile.TemporaryDirectory(prefix="training-wallpaper-",
+                                             dir=os.environ.get("XDG_RUNTIME_DIR"))
+        ppm, pdf, out = (os.path.join(folder.name, name) for name in ("full.ppm", "full.pdf", "fit"))
+        try:
+            image.write(ppm, format="ppm")
+            picture_pdf(ppm, pdf)
+            os.remove(ppm)
+            command = ["pdftoppm", "-singlefile", "-scale-to-x", str(size[0]),
+                       "-scale-to-y", str(size[1]), pdf, out]
+            if PAGE_FORMAT == "png":
+                command.insert(1, "-png")
+            job = subprocess.Popen(command, stderr=subprocess.DEVNULL)
+        except (OSError, tk.TclError, TypeError):
+            job = None
+        self.wallpaper_job = (job, folder, f"{out}.{PAGE_FORMAT}", image, size)
+        self.poll_wallpaper()
+
+    def poll_wallpaper(self):
+        job, folder, out, original, size = self.wallpaper_job
+        if job is not None and job.poll() is None:
+            self.root.after(200, self.poll_wallpaper)
+            return
+        try:
+            self.wallpaper = tk.PhotoImage(file=out) if job and job.returncode == 0 else None
+        except tk.TclError:
+            self.wallpaper = None
+        if self.wallpaper is None:
+            # pdftoppm failed: shrink by the smallest whole factor that fits instead (coarser).
+            factor = max(-(-original.width() // self.screen[0]),
+                         -(-original.height() // self.screen[1]))
+            self.wallpaper = original.subsample(factor)
+        folder.cleanup()
+        self.wallpaper_job = None
+        if self.saver.winfo_manager():
+            self.saver.config(image=self.wallpaper)
 
     def show_saver(self):
         self.reset_view()  # the next person starts at the top of the list
